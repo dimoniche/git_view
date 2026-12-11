@@ -1,6 +1,7 @@
 #include "AppLaunchOptions.h"
 
 #include "git/PathUtils.h"
+#include "ui/Language.h"
 
 #include <QCommandLineParser>
 #include <QDir>
@@ -135,6 +136,7 @@ QString AppLaunchOptions::helpText()
         "  --action <name>            Action after opening (default: open)\n"
         "  --file <path>              File path (repeatable; repo-relative or absolute)\n"
         "  --diff-scope <scope>       For file-diff: unstaged, staged, head (default: unstaged)\n"
+        "  --lang <code>              UI language: auto, en, ru (default: saved/auto)\n"
         "\n"
         "Actions:\n"
         "  open              Open the repository (default)\n"
@@ -272,6 +274,11 @@ AppLaunchOptions AppLaunchOptions::parse(const QStringList &arguments, GitServic
         QStringLiteral("scope"), QStringLiteral("unstaged"));
     parser.addOption(diffScopeOption);
 
+    QCommandLineOption langOption(
+        QStringList{QStringLiteral("lang")},
+        QStringLiteral("UI language: auto, en, ru."), QStringLiteral("code"));
+    parser.addOption(langOption);
+
     QStringList args = arguments;
     if (!parser.parse(args)) {
         options.valid = false;
@@ -321,6 +328,19 @@ AppLaunchOptions AppLaunchOptions::parse(const QStringList &arguments, GitServic
         options.errorMessage = QStringLiteral("Unknown diff scope: %1 (use unstaged, staged, or head)")
                                    .arg(parser.value(diffScopeOption));
         return options;
+    }
+
+    if (parser.isSet(langOption)) {
+        bool langOk = false;
+        const Language::Mode mode = Language::modeFromString(parser.value(langOption), &langOk);
+        if (!langOk) {
+            options.valid = false;
+            options.errorMessage =
+                QStringLiteral("Unknown language: %1 (use auto, en, or ru)")
+                    .arg(parser.value(langOption));
+            return options;
+        }
+        options.language = Language::modeToString(mode);
     }
 
     options.filePaths = parser.values(fileOption);

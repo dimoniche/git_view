@@ -17,6 +17,8 @@ private slots:
     void decodesUtf8OctalQuotedPath();
     void parsesPlainUtf8Path();
     void leadingSpacePreservedForUnstagedLine();
+    void parsesNulSeparatedRename();
+    void keepsNewlineInNulSeparatedPath();
 };
 
 void TestStatusParser::parsesStagedAddWithTwoSpaces()
@@ -120,6 +122,29 @@ void TestStatusParser::leadingSpacePreservedForUnstagedLine()
     QCOMPARE(change.path, QStringLiteral("Beta.txt"));
     QVERIFY(!change.hasStaged());
     QVERIFY(change.hasUnstaged());
+}
+
+void TestStatusParser::parsesNulSeparatedRename()
+{
+    const QString output = QStringLiteral("R  new name.txt") + QChar(0)
+                           + QStringLiteral("old name.txt") + QChar(0)
+                           + QStringLiteral("?? sp ace.txt") + QChar(0);
+
+    const std::vector<WorkingTreeChange> changes = StatusParser::parsePorcelainZOutput(output);
+    QCOMPARE(changes.size(), size_t(2));
+    QCOMPARE(changes[0].path, QStringLiteral("old name.txt -> new name.txt"));
+    QVERIFY(changes[0].hasStaged());
+    QCOMPARE(changes[1].path, QStringLiteral("sp ace.txt"));
+    QVERIFY(changes[1].isUntracked());
+}
+
+void TestStatusParser::keepsNewlineInNulSeparatedPath()
+{
+    const QString output = QStringLiteral("?? line\nbreak.txt") + QChar(0);
+
+    const std::vector<WorkingTreeChange> changes = StatusParser::parsePorcelainZOutput(output);
+    QCOMPARE(changes.size(), size_t(1));
+    QCOMPARE(changes[0].path, QStringLiteral("line\nbreak.txt"));
 }
 
 QTEST_MAIN(TestStatusParser)

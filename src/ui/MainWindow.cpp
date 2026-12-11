@@ -7,10 +7,12 @@
 #include "ui/FileHistoryDialog.h"
 #include "ui/CommitHistoryView.h"
 #include "ui/RemotesDialog.h"
+#include "ui/StashDialog.h"
 #include "ui/WorkingChangesPanel.h"
 #include "ui/RepoTerminalPanel.h"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QDialog>
@@ -18,12 +20,14 @@
 #include <QComboBox>
 #include <QLineEdit>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QRadioButton>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QItemSelectionModel>
 #include <QListWidget>
@@ -33,12 +37,16 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QTabWidget>
 #include <QTimer>
 #include <QToolBar>
 #include <QVBoxLayout>
 #include <QWidget>
+
+#include <atomic>
+#include <memory>
 
 namespace {
 
@@ -171,6 +179,15 @@ void MainWindow::setupUi()
     auto *configureIdentityAction = new QAction(tr("Configure author…"), this);
     connect(configureIdentityAction, &QAction::triggered, this, &MainWindow::configureGitIdentity);
 
+    m_stashAction = new QAction(tr("Stash changes…"), this);
+    m_stashAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
+    m_stashAction->setEnabled(false);
+    connect(m_stashAction, &QAction::triggered, this, &MainWindow::stashChanges);
+
+    m_stashesAction = new QAction(tr("Stashes…"), this);
+    m_stashesAction->setEnabled(false);
+    connect(m_stashesAction, &QAction::triggered, this, &MainWindow::showStashes);
+
     auto *repoMenu = menuBar()->addMenu(tr("&Repository"));
     repoMenu->addAction(m_checkoutAction);
     repoMenu->addAction(m_checkoutCommitAction);
@@ -183,6 +200,9 @@ void MainWindow::setupUi()
     repoMenu->addAction(m_commitAction);
     repoMenu->addAction(m_amendAction);
     repoMenu->addAction(m_undoCommitAction);
+    repoMenu->addSeparator();
+    repoMenu->addAction(m_stashAction);
+    repoMenu->addAction(m_stashesAction);
     repoMenu->addSeparator();
     repoMenu->addAction(m_discardFileAction);
     repoMenu->addAction(m_discardAllAction);
@@ -265,6 +285,21 @@ void MainWindow::setupUi()
     auto *historyColumn = new QWidget(m_mainSplitter);
     auto *historyLayout = new QVBoxLayout(historyColumn);
     historyLayout->setContentsMargins(0, 0, 0, 0);
+
+    m_logSearchEdit = new QLineEdit(historyColumn);
+    m_logSearchEdit->setPlaceholderText(tr("Search commit messages"));
+    m_logSearchEdit->setClearButtonEnabled(true);
+    m_logSearchEdit->setToolTip(tr("Filter by commit message (Ctrl+F)"));
+    historyLayout->addWidget(m_logSearchEdit);
+
+    m_logSearchTimer = new QTimer(this);
+    m_logSearchTimer->setSingleShot(true);
+    m_logSearchTimer->setInterval(300);
+    connect(m_logSearchEdit, &QLineEdit::textChanged, this, [this]() {
+        m_logSearchTimer->start();
+    });
+    connect(m_logSearchTimer, &QTimer::timeout, this, &MainWindow::applyLogSearch);
+
     m_historyView = new CommitHistoryView(historyColumn);
     connect(m_historyView, &CommitHistoryView::commitSelected, this,
             &MainWindow::onCommitSelected);
@@ -379,6 +414,32 @@ void MainWindow::setupUi()
     focusHistoryAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_1));
     connect(focusHistoryAction, &QAction::triggered, this, &MainWindow::focusHistoryPanel);
     viewMenu->addAction(focusHistoryAction);
+
+    auto *searchAction = new QAction(tr("Search commit messages"), this);
+    searchAction->setShortcut(QKeySequence::Find);
+    connect(searchAction, &QAction::triggered, this, [this]() {
+        focusHistoryPanel();
+        if (m_logSearchEdit) {
+            m_logSearchEdit->setFocus();
+            m_logSearchEdit->selectAll();
+        }
+    });
+    viewMenu->addAction(searchAction);
+
+    auto *languageMenu = viewMenu->addMenu(tr("Language"));
+    m_languageGroup = new QActionGroup(this);
+    m_languageGroup->setExclusive(true);
+
+    const auto addLanguageAction = [&](const QString &label, Language::Mode mode) {
+        QAction *action = languageMenu->addAction(label);
+        action->setCheckable(true);
+        action->setActionGroup(m_languageGroup);
+        action->setData(static_cast<int>(mode));
+        connect(action, &QAction::triggered, this, &MainWindow::chooseLanguage);
+    };
+    addLanguageAction(tr("Auto (system)"), Language::Mode::Auto);
+    addLanguageAction(QStringLiteral("English"), Language::Mode::English);
+    addLanguageAction(QStringLiteral("Русский"), Language::Mode::Russian);
 
     viewMenu->addSeparator();
     viewMenu->addAction(tr("Reset layout"), this, &MainWindow::resetLayout);
@@ -786,13 +847,20 @@ void MainWindow::setRepository(const QString &path)
     }
     m_logLimit = kInitialLogLimit;
     m_branchFilter.clear();
+    m_logSearch.clear();
+    if (m_logSearchEdit) {
+        const QSignalBlocker blocker(m_logSearchEdit);
+        m_logSearchEdit->clear();
+    }
     saveRecentRepo(topLevel);
 
     reloadBranches();
     selectCurrentBranch();
     refreshWorkingTree();
 
-    if (m_git.hasUncommittedChanges(topLevel)) {
+    if (m_dirty && m_detailsTabs->currentWidget() != m_workingPanel) {
+        // Block currentChanged so the panel is not refreshed a second time.
+        const QSignalBlocker blocker(m_detailsTabs);
         m_detailsTabs->setCurrentWidget(m_workingPanel);
     }
 
@@ -802,7 +870,6 @@ void MainWindow::setRepository(const QString &path)
         m_remotesButton->setEnabled(true);
     }
     m_loadMoreButton->setEnabled(true);
-    updateWorkingTreeActions();
     updateBranchActions();
     setStatusMessage(tr("Loaded %1").arg(topLevel));
 }
@@ -1611,22 +1678,28 @@ void MainWindow::updateWorkingTreeActions()
         return;
     }
     const bool repoOpen = m_repo.isValid();
-    const bool dirty = repoOpen && m_git.hasUncommittedChanges(m_repo.path());
+    const bool dirty = repoOpen && m_dirty;
     if (m_commitAction) {
         m_commitAction->setEnabled(repoOpen && dirty);
     }
-    const bool canAmend = repoOpen && m_git.hasCommits(m_repo.path());
+    const bool canAmend = repoOpen && m_hasCommits;
     if (m_amendAction) {
         m_amendAction->setEnabled(canAmend);
     }
     if (m_undoCommitAction) {
-        m_undoCommitAction->setEnabled(repoOpen && m_git.hasParentCommit(m_repo.path()));
+        m_undoCommitAction->setEnabled(repoOpen && m_hasParentCommit);
     }
     if (m_discardAllAction) {
         m_discardAllAction->setEnabled(repoOpen && dirty);
     }
     if (m_discardFileAction) {
         m_discardFileAction->setEnabled(repoOpen && dirty && m_workingPanel->hasSelectedChange());
+    }
+    if (m_stashAction) {
+        m_stashAction->setEnabled(repoOpen && dirty);
+    }
+    if (m_stashesAction) {
+        m_stashesAction->setEnabled(repoOpen);
     }
     m_workingPanel->setCommitEnabled(repoOpen);
     m_workingPanel->setAmendEnabled(canAmend);
@@ -1644,11 +1717,10 @@ void MainWindow::updateRepoLabel()
         return;
     }
 
-    const QString branch = m_git.displayBranchName(m_repo.path());
-    const bool dirty = m_git.hasUncommittedChanges(m_repo.path());
+    const QString branch = m_displayBranch;
     QString html = tr("Repository: %1 — branch: %2")
                        .arg(m_repo.path().toHtmlEscaped(), branch.toHtmlEscaped());
-    if (dirty) {
+    if (m_dirty) {
         html += QStringLiteral(" — <a href=\"working\">") + tr("uncommitted changes")
                 + QStringLiteral("</a>");
     }
@@ -1665,8 +1737,7 @@ void MainWindow::updateWindowTitle()
     }
 
     const QString repoName = QFileInfo(m_repo.path()).fileName();
-    const QString branch = m_git.displayBranchName(m_repo.path());
-    setWindowTitle(tr("%1 — %2 — %3").arg(appName, repoName, branch));
+    setWindowTitle(tr("%1 — %2 — %3").arg(appName, repoName, m_displayBranch));
 }
 
 void MainWindow::refreshWorkingTree()
@@ -1676,11 +1747,11 @@ void MainWindow::refreshWorkingTree()
     }
 
     m_workingPanel->refresh();
-    const bool dirty = m_git.hasUncommittedChanges(m_repo.path());
+    m_dirty = m_workingPanel->hasChanges();
     const int workingTabIndex = m_detailsTabs->indexOf(m_workingPanel);
     if (workingTabIndex >= 0) {
         m_detailsTabs->setTabText(workingTabIndex,
-                                  dirty ? tr("Working tree *") : tr("Working tree"));
+                                  m_dirty ? tr("Working tree *") : tr("Working tree"));
     }
     updateWorkingTreeActions();
     updateRepoLabel();
@@ -1701,7 +1772,15 @@ void MainWindow::reloadBranches()
     m_branchList->blockSignals(true);
 
     m_branchList->clear();
-    m_branches = m_git.branches(m_repo.path());
+    // One snapshot per refresh: the rest of the UI reads these instead of
+    // spawning `git branch --show-current` / `git status` again.
+    m_currentBranch = m_git.currentBranch(m_repo.path());
+    m_displayBranch = m_git.displayBranchName(m_repo.path(), m_currentBranch);
+    m_sync = m_git.currentBranchSyncCounts(m_repo.path(), m_currentBranch);
+    m_remotes = m_git.remotes(m_repo.path());
+    m_hasCommits = m_git.hasCommits(m_repo.path());
+    m_hasParentCommit = m_git.hasParentCommit(m_repo.path());
+    m_branches = m_git.branches(m_repo.path(), m_currentBranch);
     m_tags = m_git.tags(m_repo.path());
     if (m_branches.empty() && !m_git.lastError().isEmpty()) {
         m_branchList->blockSignals(false);
@@ -1843,7 +1922,7 @@ Branch MainWindow::branchForActions() const
         }
     }
 
-    const QString current = m_repo.isValid() ? m_git.currentBranch(m_repo.path()) : QString();
+    const QString current = m_repo.isValid() ? m_currentBranch : QString();
     for (const Branch &branch : m_branches) {
         if (branch.name == current && !branch.isRemote) {
             return branch;
@@ -1896,7 +1975,7 @@ void MainWindow::updateBranchActions()
 
     const Branch branch = branchForActions();
     const bool localBranch = repoOpen && !branch.name.isEmpty() && !branch.isRemote;
-    const bool hasRemotes = repoOpen && !m_git.remotes(m_repo.path()).isEmpty();
+    const bool hasRemotes = repoOpen && !m_remotes.isEmpty();
     const bool unpublished = localBranch && !branch.hasUpstream();
     const bool published = localBranch && branch.hasUpstream();
 
@@ -2126,6 +2205,25 @@ bool MainWindow::promptRemoteCredentials(const QString &remote, const QString &r
         return false;
     }
 
+    if (!m_git.hasCredentialHelperConfigured(m_repo.path())) {
+        const auto answer = QMessageBox::warning(
+            this, tr("Save credentials"),
+            tr("No git credential helper is configured.\n\n"
+               "To reuse this token, git_view will set\n"
+               "  credential.helper=store\n"
+               "for this repository only. The token is then saved as plain text in "
+               "~/.git-credentials.\n\n"
+               "Save the token?"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            QMessageBox::information(
+                this, tr("Remote authentication"),
+                tr("The token was not saved. The push will fail because git has no way "
+                   "to authenticate without it."));
+            return false;
+        }
+    }
+
     const GitProcessResult storeResult =
         m_git.storeRemoteCredentials(m_repo.path(), url, username, token);
     if (!storeResult.success()) {
@@ -2219,18 +2317,34 @@ bool MainWindow::executePush(const Branch &branch, const QString &remote, bool s
     const QString busyLabel =
         forceWithLease ? tr("Force pushing…")
                        : (setUpstream ? tr("Publishing branch…") : tr("Pushing…"));
-    auto runPush = [this, &branch, &remote, setUpstream, forceWithLease, busyLabel]() -> GitProcessResult {
-        return BusyOperation::run(this, busyLabel, [this, &branch, &remote, setUpstream, forceWithLease]() {
-            return setUpstream ? m_git.publishBranch(m_repo.path(), branch.name, remote)
-                               : m_git.pushBranch(m_repo.path(), branch.name, remote, forceWithLease);
-        });
+    const auto cancel = std::make_shared<std::atomic_bool>(false);
+    const auto runPush = [this, branch, remote, setUpstream, forceWithLease, busyLabel, cancel]()
+        -> GitProcessResult {
+        return BusyOperation::run(
+            this, busyLabel,
+            [this, branch, remote, setUpstream, forceWithLease, cancel]() {
+                return setUpstream
+                           ? m_git.publishBranch(m_repo.path(), branch.name, remote, cancel)
+                           : m_git.pushBranch(m_repo.path(), branch.name, remote, forceWithLease,
+                                              cancel);
+            },
+            cancel);
     };
 
     GitProcessResult result = runPush();
+    if (cancel->load()) {
+        setStatusMessage(tr("Push cancelled"));
+        return false;
+    }
     if (!result.success() && GitService::isRemoteAuthError(result)) {
         if (promptRemoteCredentials(
                 remote, tr("Authentication failed while pushing to \"%1\".").arg(remote))) {
+            cancel->store(false);
             result = runPush();
+            if (cancel->load()) {
+                setStatusMessage(tr("Push cancelled"));
+                return false;
+            }
         }
     }
 
@@ -2247,6 +2361,129 @@ bool MainWindow::executePush(const Branch &branch, const QString &remote, bool s
     }
 
     return true;
+}
+
+void MainWindow::stashChanges()
+{
+    if (!m_repo.isValid()) {
+        QMessageBox::information(this, tr("Stash"), tr("Open a repository first."));
+        return;
+    }
+
+    if (!m_git.hasUncommittedChanges(m_repo.path())) {
+        QMessageBox::information(this, tr("Stash"), tr("There are no changes to stash."));
+        return;
+    }
+
+    if (!m_git.unmergedFiles(m_repo.path()).isEmpty()) {
+        QMessageBox::critical(this, tr("Stash"),
+                              tr("Cannot stash while merge conflicts are unresolved."));
+        return;
+    }
+
+    bool ok = false;
+    const QString message = QInputDialog::getText(
+        this, tr("Stash changes"), tr("Stash message (optional):"), QLineEdit::Normal,
+        tr("WIP"), &ok);
+    if (!ok) {
+        return;
+    }
+
+    const auto includeUntracked = QMessageBox::question(
+        this, tr("Stash changes"), tr("Also stash untracked files (git stash -u)?"),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+
+    const bool withUntracked = (includeUntracked == QMessageBox::Yes);
+    const GitProcessResult result = BusyOperation::run(
+        this, tr("Stashing changes…"),
+        [this, message, withUntracked]() {
+            return m_git.stashSave(m_repo.path(), message, withUntracked);
+        });
+
+    if (!result.success()) {
+        QMessageBox::critical(
+            this, tr("Stash failed"),
+            tr("%1\n\n%2").arg(m_git.lastError(), result.stderrText.trimmed()));
+        return;
+    }
+
+    setStatusMessage(tr("Changes were stashed."));
+    refreshRepository();
+}
+
+void MainWindow::showStashes()
+{
+    if (!m_repo.isValid()) {
+        QMessageBox::information(this, tr("Stashes"), tr("Open a repository first."));
+        return;
+    }
+
+    StashDialog dialog(m_repo.path(), &m_git, this);
+    dialog.exec();
+    if (dialog.wasModified()) {
+        refreshRepository();
+    }
+}
+
+void MainWindow::setUiLanguageMode(Language::Mode mode)
+{
+    m_languageMode = mode;
+    if (!m_languageGroup) {
+        return;
+    }
+    for (QAction *action : m_languageGroup->actions()) {
+        const auto actionMode = static_cast<Language::Mode>(action->data().toInt());
+        action->setChecked(actionMode == mode);
+    }
+}
+
+void MainWindow::chooseLanguage()
+{
+    auto *action = qobject_cast<QAction *>(sender());
+    if (!action) {
+        return;
+    }
+
+    const auto mode = static_cast<Language::Mode>(action->data().toInt());
+    if (mode == m_languageMode) {
+        return;
+    }
+
+    // The chosen mode is remembered even if the user declines the restart.
+    Language::saveMode(mode);
+
+    const auto answer = QMessageBox::question(
+        this, tr("Restart required"),
+        tr("The language change takes effect after restarting git_view.\n\nRestart now?"),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+    if (answer != QMessageBox::Yes) {
+        setUiLanguageMode(mode);
+        return;
+    }
+
+    const QString program = QCoreApplication::applicationFilePath();
+    QStringList arguments = QCoreApplication::arguments().mid(1);
+    // Drop --lang so the language just chosen from the menu is not overridden.
+    for (int i = 0; i < arguments.size();) {
+        if (arguments.at(i) == QLatin1String("--lang")) {
+            arguments.removeAt(i);
+            if (i < arguments.size()) {
+                arguments.removeAt(i);
+            }
+        } else if (arguments.at(i).startsWith(QLatin1String("--lang="))) {
+            arguments.removeAt(i);
+        } else {
+            ++i;
+        }
+    }
+    if (!QProcess::startDetached(program, arguments)) {
+        setUiLanguageMode(mode);
+        QMessageBox::warning(this, tr("Restart required"),
+                             tr("Could not restart git_view. Start it again manually."));
+        return;
+    }
+
+    QTimer::singleShot(0, this, &QWidget::close);
 }
 
 void MainWindow::configureRemotes()
@@ -2292,12 +2529,13 @@ void MainWindow::reloadLog(const QString &branchFilter)
         filter.clear();
     }
     m_branchFilter = filter;
+    const QString search = m_logSearch;
 
     std::vector<Commit> commits;
     if (filter.isEmpty()) {
-        commits = m_git.logAll(m_repo.path(), m_logLimit);
+        commits = m_git.logAll(m_repo.path(), m_logLimit, search);
     } else {
-        commits = m_git.logBranch(m_repo.path(), filter, m_logLimit);
+        commits = m_git.logBranch(m_repo.path(), filter, m_logLimit, search);
     }
 
     if (commits.empty() && !m_git.lastError().isEmpty()) {
@@ -2310,7 +2548,7 @@ void MainWindow::reloadLog(const QString &branchFilter)
     const QString branchTip = filter.isEmpty() || commits.empty() ? QString() : commits.front().hash;
     m_historyView->setCommits(commits, branchTip, m_branches, m_tags);
     const int shown = static_cast<int>(commits.size());
-    const int total = m_git.commitCount(m_repo.path(), filter);
+    const int total = m_git.commitCount(m_repo.path(), filter, search);
     const bool hasMore = shown >= m_logLimit && (total == 0 || shown < total);
     m_loadMoreButton->setEnabled(hasMore);
     if (m_loadAllButton) {
@@ -2320,7 +2558,18 @@ void MainWindow::reloadLog(const QString &branchFilter)
         m_showAllCommitsButton->setVisible(!filter.isEmpty());
     }
 
-    if (filter.isEmpty()) {
+    if (!search.isEmpty()) {
+        if (shown == 0) {
+            setStatusMessage(tr("No commits match \"%1\"").arg(search));
+        } else if (hasMore) {
+            setStatusMessage(tr("%1 of %2 commits match \"%3\"")
+                                 .arg(shown)
+                                 .arg(total)
+                                 .arg(search));
+        } else {
+            setStatusMessage(tr("%1 commits match \"%2\"").arg(shown).arg(search));
+        }
+    } else if (filter.isEmpty()) {
         if (total > 0 && shown < total) {
             setStatusMessage(tr("%1 of %2 commits shown (limit %3)")
                                  .arg(shown)
@@ -2350,6 +2599,19 @@ void MainWindow::loadMoreCommits()
 {
     m_logLimit += kLogPageSize;
     reloadLog(m_branchFilter);
+}
+
+void MainWindow::applyLogSearch()
+{
+    const QString text = m_logSearchEdit ? m_logSearchEdit->text().trimmed() : QString();
+    if (text == m_logSearch) {
+        return;
+    }
+    m_logSearch = text;
+    m_logLimit = kInitialLogLimit;
+    if (m_repo.isValid()) {
+        reloadLog(m_branchFilter);
+    }
 }
 
 void MainWindow::loadAllCommits()
@@ -2841,12 +3103,18 @@ void MainWindow::fetchRemotes()
         return;
     }
 
+    const auto cancel = std::make_shared<std::atomic_bool>(false);
     const GitProcessResult result = BusyOperation::run(
         this, fetchAll ? tr("Fetching all remotes…") : tr("Fetching %1…").arg(selection),
-        [this, fetchAll, selection]() {
-            return fetchAll ? m_git.fetchAll(m_repo.path())
-                            : m_git.fetchRemote(m_repo.path(), selection);
-        });
+        [this, fetchAll, selection, cancel]() {
+            return fetchAll ? m_git.fetchAll(m_repo.path(), cancel)
+                            : m_git.fetchRemote(m_repo.path(), selection, cancel);
+        },
+        cancel);
+    if (cancel->load()) {
+        setStatusMessage(tr("Fetch cancelled"));
+        return;
+    }
     if (!result.success()) {
         QMessageBox::critical(
             this, tr("Fetch failed"),
@@ -2951,11 +3219,17 @@ void MainWindow::pullBranch(const Branch &branch)
         }
     }
 
+    const auto cancel = std::make_shared<std::atomic_bool>(false);
     const GitProcessResult result = BusyOperation::run(
         this, tr("Pulling from %1/%2…").arg(remote, remoteBranch),
-        [this, remote, remoteBranch]() {
-            return m_git.pullBranch(m_repo.path(), remote, remoteBranch);
-        });
+        [this, remote, remoteBranch, cancel]() {
+            return m_git.pullBranch(m_repo.path(), remote, remoteBranch, cancel);
+        },
+        cancel);
+    if (cancel->load()) {
+        setStatusMessage(tr("Pull cancelled"));
+        return;
+    }
     if (!result.success()) {
         QMessageBox::critical(
             this, tr("Pull failed"),
@@ -3502,12 +3776,12 @@ void MainWindow::setStatusMessage(const QString &message)
     }
 
     QStringList extras;
-    const QString branch = m_git.currentBranch(m_repo.path());
+    const QString branch = m_currentBranch;
     if (!branch.isEmpty()) {
         extras << branch;
     }
 
-    const BranchSyncCounts sync = m_git.currentBranchSyncCounts(m_repo.path());
+    const BranchSyncCounts sync = m_sync;
     if (sync.valid && !sync.upstream.isEmpty()) {
         if (sync.ahead == 0) {
             extras << tr("no unpushed commits");

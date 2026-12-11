@@ -1,13 +1,14 @@
 #include "AppLaunchOptions.h"
 #include "git_view_version.h"
 #include "git/GitService.h"
+#include "ui/Language.h"
 #include "ui/MainWindow.h"
 
 #include <QApplication>
 #include <QCoreApplication>
 #include <QGuiApplication>
 #include <QIcon>
-#include <QTimer>
+#include <QTranslator>
 #include <QTextStream>
 
 #include <cstring>
@@ -63,9 +64,23 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    // --lang overrides the language saved in settings; auto follows the locale.
+    const Language::Mode languageMode =
+        options.language.isEmpty() ? Language::savedMode()
+                                   : Language::modeFromString(options.language);
+#if defined(GIT_VIEW_HAS_TRANSLATIONS)
+    if (QTranslator *translator = Language::createTranslator(languageMode)) {
+        QApplication::installTranslator(translator);
+    }
+#endif
+
     MainWindow window;
+    window.setUiLanguageMode(languageMode);
     window.show();
-    QTimer::singleShot(0, &window, [&window, options]() { window.applyLaunchOptions(options); });
+    // Apply command-line options before the event loop starts: otherwise the
+    // pending restore-last-repository timer opens the same repo first and the
+    // whole repository is loaded twice.
+    window.applyLaunchOptions(options);
 
     return app.exec();
 }

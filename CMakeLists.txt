@@ -13,6 +13,12 @@ string(STRIP "${GIT_VIEW_VERSION}" GIT_VIEW_VERSION)
 
 project(git_view VERSION ${GIT_VIEW_VERSION} LANGUAGES C CXX)
 
+if(MSVC)
+    set(GIT_VIEW_WARNING_FLAGS /W4)
+else()
+    set(GIT_VIEW_WARNING_FLAGS -Wall -Wextra -Wpedantic)
+endif()
+
 set(GIT_VIEW_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${GIT_VIEW_GENERATED_DIR}")
 configure_file(

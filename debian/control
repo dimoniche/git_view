@@ -6,15 +6,16 @@ Build-Depends: debhelper-compat (= 13),
                cmake,
                g++,
                qt6-base-dev,
+               qt6-l10n-tools,
                git,
                pkg-config,
                python3,
                python3-pil
 Standards-Version: 4.6.2
 Rules-Requires-Root: no
-Homepage: https://github.com/example/git_view
-Vcs-Git: https://github.com/example/git_view.git
-Vcs-Browser: https://github.com/example/git_view
+Homepage: https://github.com/dimoniche/git_view
+Vcs-Git: https://github.com/dimoniche/git_view.git
+Vcs-Browser: https://github.com/dimoniche/git_view
 
 Package: git-view
 Architecture: any

@@ -47,14 +47,15 @@ export DEBEMAIL="${DEBEMAIL:-git_view@localhost}"
 if command -v dch >/dev/null 2>&1; then
     dch --newversion "$NEW_VERSION" -D unstable "$MESSAGE"
 else
-  # devscripts not installed — update only the top changelog line.
-    sed -i "1s/^git-view (.*/git-view (${NEW_VERSION}) unstable; urgency=medium/" "$CHANGELOG"
-    if ! grep -q "^  \* ${MESSAGE}$" "$CHANGELOG"; then
-        sed -i "1a\\
-\\
-  * ${MESSAGE}
-" "$CHANGELOG"
-    fi
+    # devscripts is missing: prepend a complete, well-formed changelog stanza.
+    NEW_STANZA="$(
+        printf 'git-view (%s) unstable; urgency=medium\n\n' "$NEW_VERSION"
+        printf '  * %s\n\n' "$MESSAGE"
+        printf ' -- %s <%s>  %s\n\n' "$DEBFULLNAME" "$DEBEMAIL" \
+            "$(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')"
+    )"
+    printf '%s\n\n' "$NEW_STANZA" | cat - "$CHANGELOG" > "$CHANGELOG.new"
+    mv "$CHANGELOG.new" "$CHANGELOG"
 fi
 
 echo "Debian package version: ${NEW_VERSION} (upstream ${UPSTREAM} from VERSION)"

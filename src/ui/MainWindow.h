@@ -4,6 +4,7 @@
 #include "core/Branch.h"
 #include "core/Repo.h"
 #include "core/Tag.h"
+#include "ui/Language.h"
 
 #include <QPoint>
 #include "git/GitService.h"
@@ -13,6 +14,8 @@
 
 class QListWidget;
 class QLabel;
+class QLineEdit;
+class QTimer;
 class QPushButton;
 class CommitHistoryView;
 class CommitDetailsPanel;
@@ -23,6 +26,7 @@ class QTabWidget;
 class QSplitter;
 class QAction;
 class QMenu;
+class QActionGroup;
 class QWidget;
 
 class MainWindow : public QMainWindow {
@@ -33,6 +37,7 @@ public:
 
     bool openRepositoryAt(const QString &path);
     void applyLaunchOptions(const AppLaunchOptions &options);
+    void setUiLanguageMode(Language::Mode mode);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -46,6 +51,7 @@ private slots:
     void createBranch(const QString &startPointHint = {});
     void focusCommitDetails(const QString &hash);
     void loadMoreCommits();
+    void applyLogSearch();
     void loadAllCommits();
     void filterLogToBranch(int row);
     void showAllCommits();
@@ -76,6 +82,9 @@ private slots:
     void fetchRemotes();
     void publishOrPushSelectedBranch();
     void configureRemotes();
+    void stashChanges();
+    void showStashes();
+    void chooseLanguage();
     void configureGitIdentity();
     void showBranchContextMenu(const QPoint &pos);
 
@@ -126,6 +135,14 @@ private:
     std::vector<Branch> m_branches;
     std::vector<Tag> m_tags;
     QString m_branchFilter;
+    QString m_logSearch;
+    QString m_currentBranch;
+    QString m_displayBranch;
+    BranchSyncCounts m_sync;
+    QStringList m_remotes;
+    bool m_dirty = false;
+    bool m_hasCommits = false;
+    bool m_hasParentCommit = false;
     int m_logLimit = 500;
 
     QLabel *m_repoLabel = nullptr;
@@ -145,6 +162,8 @@ private:
     QPushButton *m_showAllCommitsButton = nullptr;
     QPushButton *m_loadMoreButton = nullptr;
     QPushButton *m_loadAllButton = nullptr;
+    QLineEdit *m_logSearchEdit = nullptr;
+    QTimer *m_logSearchTimer = nullptr;
 
     QSplitter *m_rootSplitter = nullptr;
     QSplitter *m_mainSplitter = nullptr;
@@ -165,6 +184,10 @@ private:
     QAction *m_fetchAction = nullptr;
     QAction *m_pullAction = nullptr;
     QAction *m_toggleTerminalAction = nullptr;
+    QAction *m_stashAction = nullptr;
+    QAction *m_stashesAction = nullptr;
+    QActionGroup *m_languageGroup = nullptr;
+    Language::Mode m_languageMode = Language::Mode::Auto;
     QMenu *m_recentReposMenu = nullptr;
     bool m_syncingBranchList = false;
 };

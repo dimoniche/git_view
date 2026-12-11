@@ -41,9 +41,7 @@ QStringList uniquePaths(QStringList paths)
     return paths;
 }
 
-QStringList pathsForStagedDiff(const GitProcessRunner &runner,
-                               const QString &repoPath,
-                               const QString &statusPath)
+QStringList directStagedPaths(const QString &statusPath)
 {
     QStringList paths = pathsForDiff(statusPath);
     const QString normalized = StatusParser::normalizeGitPath(statusPath);
@@ -52,19 +50,29 @@ QStringList pathsForStagedDiff(const GitProcessRunner &runner,
         paths.append(QStringLiteral("./") + normalized);
     }
 
+    return uniquePaths(paths);
+}
+
+// Expensive fallback: finds the exact index spelling of a path. Status output
+// normally matches, so this only runs when the direct paths produced no diff.
+QStringList stagedIndexCandidates(const GitProcessRunner &runner,
+                                  const QString &repoPath,
+                                  const QString &normalizedPath)
+{
     const GitProcessResult nameResult =
         runner.run(repoPath, {QStringLiteral("diff"), QStringLiteral("--cached"),
-                              QStringLiteral("--name-only")});
-    if (nameResult.success()) {
-        for (const QString &line : nameResult.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-            const QString name = StatusParser::normalizeGitPath(line);
-            if (name.compare(normalized, Qt::CaseInsensitive) == 0) {
-                paths.prepend(name);
-            }
-        }
+                              QStringLiteral("--name-only"), QStringLiteral("-z")});
+    if (!nameResult.success()) {
+        return {};
     }
 
-    return uniquePaths(paths);
+    QStringList matches;
+    for (const QString &name : StatusParser::splitNulSeparated(nameResult.stdoutText)) {
+        if (name.compare(normalizedPath, Qt::CaseInsensitive) == 0) {
+            matches.append(name);
+        }
+    }
+    return matches;
 }
 
 bool pathIsGitlink(const GitProcessRunner &runner,
@@ -156,6 +164,35 @@ QString credentialPasswordFromOutput(const QString &output)
         }
     }
     return {};
+}
+
+QString shellQuoteArg(const QString &arg)
+{
+    if (arg.isEmpty()) {
+        return QStringLiteral("''");
+    }
+
+    static const QRegularExpression needsQuoting(
+        QStringLiteral("[^A-Za-z0-9_@%+=:,./-]"));
+    if (!needsQuoting.match(arg).hasMatch()) {
+        return arg;
+    }
+
+    QString quoted = arg;
+    quoted.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+    return QLatin1Char('\'') + quoted + QLatin1Char('\'');
+}
+
+// Human-readable command shown as "Try in terminal: …", so it must be
+// copy-pasteable even for paths containing spaces or quotes.
+QString formatGitCommand(const QString &repoPath, const QStringList &args)
+{
+    QStringList parts{QStringLiteral("git"), QStringLiteral("-C"),
+                      shellQuoteArg(QDir::toNativeSeparators(repoPath))};
+    for (const QString &arg : args) {
+        parts << shellQuoteArg(arg);
+    }
+    return parts.join(QLatin1Char(' '));
 }
 
 } // namespace
@@ -256,24 +293,27 @@ GitProcessResult GitService::initRepository(const QString &path,
     return result;
 }
 
-std::vector<Commit> GitService::logAll(const QString &repoPath, int maxCount) const
+std::vector<Commit> GitService::logAll(const QString &repoPath, int maxCount,
+                                       const QString &messageFilter) const
 {
-    return runLog(repoPath, {QStringLiteral("--all")}, maxCount);
+    return runLog(repoPath, {QStringLiteral("--all")}, maxCount, messageFilter);
 }
 
 std::vector<Commit> GitService::logBranch(const QString &repoPath,
                                           const QString &branch,
-                                          int maxCount) const
+                                          int maxCount,
+                                          const QString &messageFilter) const
 {
     if (isDetachedHeadLabel(branch)) {
-        return runLog(repoPath, {QStringLiteral("HEAD")}, maxCount);
+        return runLog(repoPath, {QStringLiteral("HEAD")}, maxCount, messageFilter);
     }
-    return runLog(repoPath, {branch}, maxCount);
+    return runLog(repoPath, {branch}, maxCount, messageFilter);
 }
 
 std::vector<Commit> GitService::runLog(const QString &repoPath,
                                        const QStringList &extraArgs,
-                                       int maxCount) const
+                                       int maxCount,
+                                       const QString &messageFilter) const
 {
     m_lastError.clear();
 
@@ -285,6 +325,15 @@ std::vector<Commit> GitService::runLog(const QString &repoPath,
          << QStringLiteral("--format=%H%x09%P%x09%an%x09%ad%x09%s")
          << QStringLiteral("--date=iso-strict");
 
+    const QString filter = messageFilter.trimmed();
+    if (!filter.isEmpty()) {
+        // Fixed strings: users type plain text, not regexes. Messages are
+        // matched case-insensitively, like GitHub's commit search.
+        args << QStringLiteral("-i")
+             << QStringLiteral("--fixed-strings")
+             << QStringLiteral("--grep=") + filter;
+    }
+
     const GitProcessResult result = m_runner.run(repoPath, args);
     if (!result.success()) {
         setError(QStringLiteral("git log failed"), result);
@@ -294,7 +343,8 @@ std::vector<Commit> GitService::runLog(const QString &repoPath,
     return LogParser::parseLogOutput(result.stdoutText);
 }
 
-int GitService::commitCount(const QString &repoPath, const QString &branch) const
+int GitService::commitCount(const QString &repoPath, const QString &branch,
+                            const QString &messageFilter) const
 {
     QStringList args{QStringLiteral("rev-list"), QStringLiteral("--count")};
     const QString trimmed = branch.trimmed();
@@ -302,6 +352,13 @@ int GitService::commitCount(const QString &repoPath, const QString &branch) cons
         args << QStringLiteral("--all");
     } else {
         args << trimmed;
+    }
+
+    const QString filter = messageFilter.trimmed();
+    if (!filter.isEmpty()) {
+        args << QStringLiteral("-i")
+             << QStringLiteral("--fixed-strings")
+             << QStringLiteral("--grep=") + filter;
     }
 
     const GitProcessResult result = m_runner.run(repoPath, args);
@@ -314,12 +371,14 @@ int GitService::commitCount(const QString &repoPath, const QString &branch) cons
     return ok ? count : 0;
 }
 
-std::vector<Branch> GitService::branches(const QString &repoPath) const
+std::vector<Branch> GitService::branches(const QString &repoPath,
+                                         const QString &knownCurrentBranch) const
 {
     m_lastError.clear();
     std::vector<Branch> list;
 
-    const QString current = currentBranch(repoPath);
+    const QString current =
+        knownCurrentBranch.isEmpty() ? currentBranch(repoPath) : knownCurrentBranch;
     const bool detached = (current == QLatin1String("HEAD"));
     QString headHash;
     if (detached) {
@@ -482,9 +541,11 @@ bool GitService::isPseudoDetachedBranchName(const QString &name)
     return isDetachedHeadLabel(name);
 }
 
-QString GitService::displayBranchName(const QString &repoPath) const
+QString GitService::displayBranchName(const QString &repoPath,
+                                      const QString &knownCurrentBranch) const
 {
-    const QString branch = currentBranch(repoPath);
+    const QString branch =
+        knownCurrentBranch.isEmpty() ? currentBranch(repoPath) : knownCurrentBranch;
     if (branch != QLatin1String("HEAD")) {
         return branch;
     }
@@ -505,11 +566,12 @@ QString GitService::displayBranchName(const QString &repoPath) const
     return QStringLiteral("%1 (detached)").arg(name);
 }
 
-BranchSyncCounts GitService::currentBranchSyncCounts(const QString &repoPath) const
+BranchSyncCounts GitService::currentBranchSyncCounts(const QString &repoPath,
+                                                    const QString &knownBranch) const
 {
     BranchSyncCounts counts;
 
-    const QString branch = currentBranch(repoPath);
+    const QString branch = knownBranch.isEmpty() ? currentBranch(repoPath) : knownBranch;
     if (branch.isEmpty() || branch == QLatin1String("HEAD")) {
         return counts;
     }
@@ -1208,7 +1270,8 @@ GitProcessResult GitService::setRemoteUrl(const QString &repoPath,
 
 GitProcessResult GitService::publishBranch(const QString &repoPath,
                                            const QString &branchName,
-                                           const QString &remote) const
+                                           const QString &remote,
+                                           GitProcessRunner::CancelFlag cancel) const
 {
     m_lastError.clear();
 
@@ -1221,8 +1284,10 @@ GitProcessResult GitService::publishBranch(const QString &repoPath,
         return result;
     }
 
-    const GitProcessResult result = m_runner.run(
-        repoPath, {QStringLiteral("push"), QStringLiteral("-u"), trimmedRemote, trimmedBranch});
+    const GitProcessResult result =
+        m_runner.run(repoPath,
+                     {QStringLiteral("push"), QStringLiteral("-u"), trimmedRemote, trimmedBranch},
+                     cancel);
     if (!result.success()) {
         setError(QStringLiteral("git push -u failed"), result);
     }
@@ -1232,7 +1297,8 @@ GitProcessResult GitService::publishBranch(const QString &repoPath,
 GitProcessResult GitService::pushBranch(const QString &repoPath,
                                         const QString &branchName,
                                         const QString &remote,
-                                        bool forceWithLease) const
+                                        bool forceWithLease,
+                                        GitProcessRunner::CancelFlag cancel) const
 {
     m_lastError.clear();
 
@@ -1251,7 +1317,7 @@ GitProcessResult GitService::pushBranch(const QString &repoPath,
     }
     args << trimmedRemote << trimmedBranch;
 
-    const GitProcessResult result = m_runner.run(repoPath, args);
+    const GitProcessResult result = m_runner.run(repoPath, args, cancel);
     if (!result.success()) {
         setError(QStringLiteral("git push failed"), result);
     }
@@ -1260,7 +1326,8 @@ GitProcessResult GitService::pushBranch(const QString &repoPath,
 
 GitProcessResult GitService::pullBranch(const QString &repoPath,
                                         const QString &remote,
-                                        const QString &branchName) const
+                                        const QString &branchName,
+                                        GitProcessRunner::CancelFlag cancel) const
 {
     m_lastError.clear();
 
@@ -1278,26 +1345,30 @@ GitProcessResult GitService::pullBranch(const QString &repoPath,
         args << trimmedBranch;
     }
 
-    const GitProcessResult result = m_runner.run(repoPath, args);
+    const GitProcessResult result = m_runner.run(repoPath, args, cancel);
     if (!result.success()) {
         setError(QStringLiteral("git pull failed"), result);
     }
     return result;
 }
 
-GitProcessResult GitService::fetchAll(const QString &repoPath) const
+GitProcessResult GitService::fetchAll(const QString &repoPath,
+                                      GitProcessRunner::CancelFlag cancel) const
 {
     m_lastError.clear();
 
-    const GitProcessResult result = m_runner.run(
-        repoPath, {QStringLiteral("fetch"), QStringLiteral("--all"), QStringLiteral("--prune")});
+    const GitProcessResult result =
+        m_runner.run(repoPath,
+                     {QStringLiteral("fetch"), QStringLiteral("--all"), QStringLiteral("--prune")},
+                     cancel);
     if (!result.success()) {
         setError(QStringLiteral("git fetch failed"), result);
     }
     return result;
 }
 
-GitProcessResult GitService::fetchRemote(const QString &repoPath, const QString &remote) const
+GitProcessResult GitService::fetchRemote(const QString &repoPath, const QString &remote,
+                                         GitProcessRunner::CancelFlag cancel) const
 {
     m_lastError.clear();
 
@@ -1309,8 +1380,9 @@ GitProcessResult GitService::fetchRemote(const QString &repoPath, const QString 
         return result;
     }
 
-    const GitProcessResult result = m_runner.run(
-        repoPath, {QStringLiteral("fetch"), QStringLiteral("--prune"), trimmedRemote});
+    const GitProcessResult result =
+        m_runner.run(repoPath, {QStringLiteral("fetch"), QStringLiteral("--prune"), trimmedRemote},
+                     cancel);
     if (!result.success()) {
         setError(QStringLiteral("git fetch failed"), result);
     }
@@ -1326,6 +1398,11 @@ QString GitService::configValue(const QString &repoPath, const QString &key) con
         return {};
     }
     return result.stdoutText.trimmed();
+}
+
+bool GitService::hasCredentialHelperConfigured(const QString &repoPath) const
+{
+    return !configValue(repoPath, QStringLiteral("credential.helper")).isEmpty();
 }
 
 bool GitService::hasUserIdentity(const QString &repoPath) const
@@ -1428,7 +1505,8 @@ bool GitService::isRemoteAuthError(const GitProcessResult &result)
            || text.contains(QStringLiteral("access denied"), Qt::CaseInsensitive);
 }
 
-GitProcessResult GitService::probeRemote(const QString &repoPath, const QString &remote) const
+GitProcessResult GitService::probeRemote(const QString &repoPath, const QString &remote,
+                                         GitProcessRunner::CancelFlag cancel) const
 {
     m_lastError.clear();
 
@@ -1441,7 +1519,8 @@ GitProcessResult GitService::probeRemote(const QString &repoPath, const QString 
     }
 
     const GitProcessResult result =
-        m_runner.run(repoPath, {QStringLiteral("ls-remote"), trimmedRemote, QStringLiteral("HEAD")});
+        m_runner.run(repoPath,
+                     {QStringLiteral("ls-remote"), trimmedRemote, QStringLiteral("HEAD")}, cancel);
     if (!result.success()) {
         setError(QStringLiteral("git ls-remote failed"), result);
     }
@@ -1498,11 +1577,13 @@ GitProcessResult GitService::storeRemoteCredentials(const QString &repoPath,
         return result;
     }
 
-    if (configValue(repoPath, QStringLiteral("credential.helper")).isEmpty()) {
+    if (!hasCredentialHelperConfigured(repoPath)) {
+        // Scope the helper to this repository: writing --global would silently
+        // change the user's git setup for every other repository.
         const GitProcessResult helperResult = m_runner.run(
             repoPath,
-            {QStringLiteral("config"), QStringLiteral("--global"), QStringLiteral("credential.helper"),
-             QStringLiteral("store")});
+            {QStringLiteral("config"), QStringLiteral("--local"),
+             QStringLiteral("credential.helper"), QStringLiteral("store")});
         if (!helperResult.success()) {
             setError(QStringLiteral("git config credential.helper failed"), helperResult);
             return helperResult;
@@ -1657,22 +1738,29 @@ CommitDetails GitService::commitDetails(const QString &repoPath, const QString &
     const GitProcessResult diffResult =
         m_runner.run(repoPath, {QStringLiteral("diff-tree"), QStringLiteral("--root"),
                                 QStringLiteral("--no-commit-id"), QStringLiteral("--name-status"),
-                                QStringLiteral("-r"), hash});
+                                QStringLiteral("-r"), QStringLiteral("-z"), hash});
     if (!diffResult.success()) {
         setError(QStringLiteral("git diff-tree failed"), diffResult);
         return details;
     }
 
-    const QStringList lines = diffResult.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-    for (QString line : lines) {
-        line = line.trimmed();
-        const int tab = line.indexOf(QLatin1Char('\t'));
-        if (tab < 1) {
+    const QStringList fields = StatusParser::splitNulSeparated(diffResult.stdoutText);
+    for (int i = 0; i < fields.size(); ++i) {
+        const QString status = fields.at(i).trimmed();
+        if (status.isEmpty() || i + 1 >= fields.size()) {
             continue;
         }
+
         CommitFileChange change;
-        change.status = line.left(tab).trimmed();
-        change.path = line.mid(tab + 1).trimmed();
+        change.status = status;
+
+        QString path = fields.at(++i);
+        if (status.startsWith(QLatin1Char('R')) || status.startsWith(QLatin1Char('C'))) {
+            if (i + 1 < fields.size()) {
+                path = fields.at(++i); // the new path follows the original one
+            }
+        }
+        change.path = path;
         details.files.push_back(std::move(change));
     }
 
@@ -1685,27 +1773,14 @@ std::vector<WorkingTreeChange> GitService::workingTreeChanges(const QString &rep
     std::vector<WorkingTreeChange> changes;
 
     const GitProcessResult result =
-        m_runner.run(repoPath, {QStringLiteral("status"), QStringLiteral("--porcelain")});
+        m_runner.run(repoPath, {QStringLiteral("status"), QStringLiteral("--porcelain"),
+                                QStringLiteral("-z")});
     if (!result.success()) {
         setError(QStringLiteral("git status failed"), result);
         return changes;
     }
 
-    const QStringList lines = result.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-    for (QString line : lines) {
-        line = StatusParser::normalizePorcelainLine(line);
-        if (line.size() < 3) {
-            continue;
-        }
-
-        WorkingTreeChange change;
-        if (!StatusParser::parsePorcelainLine(line, &change)) {
-            continue;
-        }
-        changes.push_back(std::move(change));
-    }
-
-    return changes;
+    return StatusParser::parsePorcelainZOutput(result.stdoutText);
 }
 
 WorkingTreeChange GitService::changeForPath(const QString &repoPath, const QString &path) const
@@ -1717,16 +1792,15 @@ WorkingTreeChange GitService::changeForPath(const QString &repoPath, const QStri
     }
 
     const GitProcessResult result = m_runner.run(
-        repoPath, {QStringLiteral("status"), QStringLiteral("--porcelain"), QStringLiteral("--"),
-                   normalizedPath});
+        repoPath, {QStringLiteral("status"), QStringLiteral("--porcelain"), QStringLiteral("-z"),
+                   QStringLiteral("--"), normalizedPath});
     if (!result.success()) {
         return change;
     }
 
-    for (QString line : result.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-        line = StatusParser::normalizePorcelainLine(line);
-        WorkingTreeChange parsed;
-        if (StatusParser::parsePorcelainLine(line, &parsed) && parsed.path == normalizedPath) {
+    const QString renamedFromSuffix = QStringLiteral(" -> ") + normalizedPath;
+    for (const WorkingTreeChange &parsed : StatusParser::parsePorcelainZOutput(result.stdoutText)) {
+        if (parsed.path == normalizedPath || parsed.path.endsWith(renamedFromSuffix)) {
             return parsed;
         }
     }
@@ -1741,23 +1815,40 @@ bool GitService::hasCachedDiffForPath(const QString &repoPath, const QString &pa
         return false;
     }
 
-    for (const QString &diffPath : pathsForStagedDiff(m_runner, repoPath, normalizedPath)) {
-        const GitProcessResult result =
-            m_runner.run(repoPath, {QStringLiteral("diff"), QStringLiteral("--cached"),
-                                    QStringLiteral("--quiet"), QStringLiteral("--"), diffPath});
-        if (result.exitCode == 1) {
-            return true;
+    const auto hasCachedDiff = [&](const QStringList &paths) {
+        for (const QString &diffPath : paths) {
+            const GitProcessResult result =
+                m_runner.run(repoPath, {QStringLiteral("diff"), QStringLiteral("--cached"),
+                                        QStringLiteral("--quiet"), QStringLiteral("--"), diffPath});
+            if (result.exitCode == 1) {
+                return true;
+            }
         }
-    }
+        return false;
+    };
 
-    return false;
+    if (hasCachedDiff(directStagedPaths(normalizedPath))) {
+        return true;
+    }
+    return hasCachedDiff(stagedIndexCandidates(m_runner, repoPath, normalizedPath));
+}
+
+QStringList GitService::stagedPaths(const QString &repoPath) const
+{
+    m_lastError.clear();
+    const GitProcessResult result =
+        m_runner.run(repoPath, {QStringLiteral("diff"), QStringLiteral("--cached"),
+                                QStringLiteral("--name-only"), QStringLiteral("-z")});
+    if (!result.success()) {
+        setError(QStringLiteral("git diff --cached failed"), result);
+        return {};
+    }
+    return StatusParser::splitNulSeparated(result.stdoutText);
 }
 
 QString GitService::runDiffCommand(const QString &repoPath, const QStringList &args) const
 {
-    m_lastDiffCommand =
-        QStringLiteral("git -C ") + QDir::toNativeSeparators(repoPath) + QLatin1Char(' ')
-        + args.join(QLatin1Char(' '));
+    m_lastDiffCommand = formatGitCommand(repoPath, args);
 
     const GitProcessResult result = m_runner.run(repoPath, args);
     if (!result.stdoutText.trimmed().isEmpty()) {
@@ -1776,11 +1867,10 @@ QString GitService::stagedDiffForPath(const QString &repoPath, const QString &pa
         return {};
     }
 
-    const QStringList diffPaths = pathsForStagedDiff(m_runner, repoPath, normalizedPath);
+    QStringList diffPaths = directStagedPaths(normalizedPath);
 
     auto recordCommand = [&](const QStringList &args) {
-        m_lastDiffCommand = QStringLiteral("git -C ") + QDir::toNativeSeparators(repoPath)
-                            + QLatin1Char(' ') + args.join(QLatin1Char(' '));
+        m_lastDiffCommand = formatGitCommand(repoPath, args);
     };
 
     auto tryCachedForPath = [&](const QString &diffPath) -> QString {
@@ -1802,13 +1892,30 @@ QString GitService::stagedDiffForPath(const QString &repoPath, const QString &pa
         return {};
     };
 
-    for (const QString &diffPath : diffPaths) {
-        const QString patch = tryCachedForPath(diffPath);
-        if (!patch.isEmpty()) {
-            return patch;
+    auto tryCachedForAll = [&]() -> QString {
+        for (const QString &diffPath : diffPaths) {
+            const QString patch = tryCachedForPath(diffPath);
+            if (!patch.isEmpty()) {
+                return patch;
+            }
+            if (m_lastDiffIsBinary) {
+                return {};
+            }
         }
-        if (m_lastDiffIsBinary) {
-            return {};
+        return {};
+    };
+
+    QString patch = tryCachedForAll();
+    if (!patch.isEmpty() || m_lastDiffIsBinary) {
+        return patch;
+    }
+
+    const QStringList candidates = stagedIndexCandidates(m_runner, repoPath, normalizedPath);
+    if (!candidates.isEmpty()) {
+        diffPaths = uniquePaths(candidates + diffPaths);
+        patch = tryCachedForAll();
+        if (!patch.isEmpty() || m_lastDiffIsBinary) {
+            return patch;
         }
     }
 
@@ -2185,15 +2292,135 @@ QStringList GitService::unmergedFiles(const QString &repoPath) const
 {
     const GitProcessResult result = m_runner.run(
         repoPath, {QStringLiteral("diff"), QStringLiteral("--name-only"),
-                   QStringLiteral("--diff-filter=U")});
+                   QStringLiteral("--diff-filter=U"), QStringLiteral("-z")});
     if (!result.success()) {
         return {};
     }
-    QStringList files = result.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-    for (QString &file : files) {
-        file = file.trimmed();
+    return StatusParser::splitNulSeparated(result.stdoutText);
+}
+
+std::vector<StashEntry> GitService::stashes(const QString &repoPath) const
+{
+    m_lastError.clear();
+    std::vector<StashEntry> list;
+
+    const GitProcessResult result =
+        m_runner.run(repoPath, {QStringLiteral("stash"), QStringLiteral("list"),
+                                QStringLiteral("--format=%gd%x09%s")});
+    if (!result.success()) {
+        setError(QStringLiteral("git stash list failed"), result);
+        return list;
     }
-    return files;
+
+    for (const QString &line :
+         result.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        const int tab = line.indexOf(QLatin1Char('\t'));
+        if (tab <= 0) {
+            continue;
+        }
+
+        StashEntry entry;
+        entry.ref = line.left(tab).trimmed();
+        entry.description = line.mid(tab + 1);
+        // "stash@{2}" -> 2
+        const int open = entry.ref.indexOf(QLatin1Char('{'));
+        const int close = entry.ref.indexOf(QLatin1Char('}'));
+        bool ok = false;
+        if (open >= 0 && close > open) {
+            entry.index = entry.ref.mid(open + 1, close - open - 1).toInt(&ok);
+        }
+        if (!ok) {
+            continue;
+        }
+        list.push_back(std::move(entry));
+    }
+
+    return list;
+}
+
+GitProcessResult GitService::stashSave(const QString &repoPath, const QString &message,
+                                       bool includeUntracked) const
+{
+    m_lastError.clear();
+
+    if (!hasUncommittedChanges(repoPath)) {
+        m_lastError = QStringLiteral("There are no changes to stash");
+        GitProcessResult result;
+        result.exitCode = 1;
+        return result;
+    }
+
+    QStringList args{QStringLiteral("stash"), QStringLiteral("push")};
+    if (includeUntracked) {
+        args << QStringLiteral("--include-untracked");
+    }
+    const QString trimmed = message.trimmed();
+    if (!trimmed.isEmpty()) {
+        args << QStringLiteral("-m") << trimmed;
+    }
+
+    const GitProcessResult result = m_runner.run(repoPath, args);
+    if (!result.success()) {
+        setError(QStringLiteral("git stash push failed"), result);
+    }
+    return result;
+}
+
+GitProcessResult GitService::stashApply(const QString &repoPath, int index) const
+{
+    m_lastError.clear();
+    if (index < 0) {
+        m_lastError = QStringLiteral("Invalid stash index");
+        GitProcessResult result;
+        result.exitCode = 1;
+        return result;
+    }
+
+    const GitProcessResult result = m_runner.run(
+        repoPath, {QStringLiteral("stash"), QStringLiteral("apply"),
+                   QStringLiteral("stash@{%1}").arg(index)});
+    if (!result.success()) {
+        setError(QStringLiteral("git stash apply failed"), result);
+    }
+    return result;
+}
+
+GitProcessResult GitService::stashPop(const QString &repoPath, int index) const
+{
+    m_lastError.clear();
+    if (index < 0) {
+        m_lastError = QStringLiteral("Invalid stash index");
+        GitProcessResult result;
+        result.exitCode = 1;
+        return result;
+    }
+
+    const GitProcessResult result = m_runner.run(
+        repoPath, {QStringLiteral("stash"), QStringLiteral("pop"),
+                   QStringLiteral("stash@{%1}").arg(index)});
+    if (!result.success()) {
+        setError(QStringLiteral("git stash pop failed"), result);
+    }
+    return result;
+}
+
+GitProcessResult GitService::stashDrop(const QString &repoPath, int index) const
+{
+    m_lastError.clear();
+    if (index < 0) {
+        m_lastError = QStringLiteral("Invalid stash index");
+        GitProcessResult result;
+        result.exitCode = 1;
+        return result;
+    }
+
+    const GitProcessResult result = m_runner.run(
+        repoPath, {QStringLiteral("stash"), QStringLiteral("drop"),
+                   QStringLiteral("stash@{%1}").arg(index)});
+    if (!result.success()) {
+        setError(QStringLiteral("git stash drop failed"), result);
+    }
+    return result;
 }
 
 GitProcessResult GitService::merge(const QString &repoPath,

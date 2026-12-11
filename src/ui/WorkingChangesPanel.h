@@ -4,6 +4,7 @@
 #include "git/GitService.h"
 #include "ui/DiffViewerDialog.h"
 
+#include <QSet>
 #include <QWidget>
 #include <vector>
 
@@ -21,6 +22,7 @@ public:
 
     void setRepoContext(const QString &repoPath, GitService *git);
     void refresh();
+    bool hasChanges() const { return !m_allChanges.empty(); }
     void setCommitEnabled(bool enabled);
     void setAmendEnabled(bool enabled);
     bool selectFilePath(const QString &repoRelativePath);
@@ -77,6 +79,8 @@ private:
     QString m_repoPath;
     GitService *m_git = nullptr;
     std::vector<WorkingTreeChange> m_allChanges;
+    QSet<QString> m_stagedPaths;
+    bool m_stagedPathsLoaded = false;
 
     QLabel *m_summaryLabel = nullptr;
     QPushButton *m_commitButton = nullptr;

@@ -50,3 +50,10 @@ git_view_autogen/
 /tests/test_live_staged
 /tests/test_log_parser
 /tests/test_status_parser
+
+.cache
+
+# Generated deployment / OS artifacts
+.DS_Store
+.qt/
+obj-*/

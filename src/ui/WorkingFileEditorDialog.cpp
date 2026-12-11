@@ -16,6 +16,7 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QSaveFile>
 #include <QShortcut>
 #include <QSizeGrip>
 #include <QVBoxLayout>
@@ -109,6 +110,41 @@ QFont editorMonospaceFont(const QFont &base)
     return font;
 }
 
+// GitService decodes the working tree as UTF-8; saving a re-encoded QString
+// back would silently mangle files in any other encoding.
+bool worktreeFileIsUtf8(const QString &repoPath, const QString &path, QString *error)
+{
+    const QString absPath = QDir(repoPath).filePath(path);
+    QFile file(absPath);
+    if (!file.exists()) {
+        return true; // content is loaded from the index
+    }
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error) {
+            *error = file.errorString();
+        }
+        return false;
+    }
+    const QByteArray bytes = file.readAll();
+    if (bytes.contains('\0')) {
+        return true; // binary files are rejected before this point
+    }
+
+    // QString::fromUtf8() drops a leading BOM, so compare the payload without it.
+    QByteArray payload = bytes;
+    if (payload.startsWith("\xEF\xBB\xBF")) {
+        payload.remove(0, 3);
+    }
+    if (QString::fromUtf8(payload).toUtf8() != payload) {
+        if (error) {
+            *error = WorkingFileEditorDialog::tr(
+                "File is not valid UTF-8 text. Editing is disabled to avoid corrupting it.");
+        }
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 WorkingFileEditorDialog::OpenCheck WorkingFileEditorDialog::checkEditable(
@@ -126,6 +162,13 @@ WorkingFileEditorDialog::OpenCheck WorkingFileEditorDialog::checkEditable(
         check.error = loaded.error;
         return check;
     }
+
+    QString encodingError;
+    if (!worktreeFileIsUtf8(repoPath, relativePath, &encodingError)) {
+        check.error = encodingError;
+        return check;
+    }
+
     check.canOpen = true;
     return check;
 }
@@ -259,6 +302,7 @@ bool WorkingFileEditorDialog::loadContent()
     m_loadedContent = loaded.content;
     m_editor->setPlainText(m_loadedContent);
     m_dirty = false;
+    captureDiskState();
     updateSaveState();
     return true;
 }
@@ -276,6 +320,19 @@ bool WorkingFileEditorDialog::saveToDisk()
 
     const QString content = m_editor->toPlainText();
     const QString absPath = absolutePath();
+
+    if (diskChangedSinceLoad()) {
+        const auto answer = QMessageBox::warning(
+            this, tr("Save file"),
+            tr("\"%1\" was changed on disk after it was opened.\n"
+               "Overwrite those changes?")
+                .arg(m_relativePath),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            return false;
+        }
+    }
+
     const QFileInfo info(absPath);
     const QDir parentDir = info.dir();
     if (!parentDir.exists() && !parentDir.mkpath(QStringLiteral("."))) {
@@ -284,14 +341,27 @@ bool WorkingFileEditorDialog::saveToDisk()
         return false;
     }
 
-    QFile file(absPath);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
+    // QSaveFile writes to a temporary file and renames it on commit, so a
+    // crash or a full disk can never leave a truncated file behind.
+    QSaveFile file(absPath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         QMessageBox::warning(this, tr("Save file"),
                              tr("Could not write \"%1\": %2").arg(absPath, file.errorString()));
         return false;
     }
 
-    if (file.write(content.toUtf8()) < 0) {
+    QByteArray bytes = content.toUtf8();
+    if (m_utf8Bom) {
+        bytes.prepend("\xEF\xBB\xBF");
+    }
+    if (file.write(bytes) != bytes.size()) {
+        file.cancelWriting();
+        QMessageBox::warning(this, tr("Save file"),
+                             tr("Could not write \"%1\": %2").arg(absPath, file.errorString()));
+        return false;
+    }
+
+    if (!file.commit()) {
         QMessageBox::warning(this, tr("Save file"),
                              tr("Could not write \"%1\": %2").arg(absPath, file.errorString()));
         return false;
@@ -299,11 +369,41 @@ bool WorkingFileEditorDialog::saveToDisk()
 
     m_loadedContent = content;
     m_dirty = false;
+    captureDiskState();
     m_statusLabel->setText(tr("Saved."));
     if (m_onSaved) {
         m_onSaved();
     }
     return true;
+}
+
+void WorkingFileEditorDialog::captureDiskState()
+{
+    const QFileInfo info(absolutePath());
+    if (info.exists()) {
+        m_loadedModified = info.lastModified();
+        m_loadedSize = info.size();
+
+        // QString::fromUtf8() strips the BOM, so remember it to write it back.
+        QFile file(info.filePath());
+        m_utf8Bom = file.open(QIODevice::ReadOnly) && file.read(3) == QByteArray("\xEF\xBB\xBF");
+    } else {
+        m_loadedModified = QDateTime();
+        m_loadedSize = -1;
+        m_utf8Bom = false;
+    }
+}
+
+bool WorkingFileEditorDialog::diskChangedSinceLoad() const
+{
+    const QFileInfo info(absolutePath());
+    if (!info.exists()) {
+        return m_loadedSize >= 0; // file was deleted behind our back
+    }
+    if (m_loadedSize < 0) {
+        return true; // file was created behind our back
+    }
+    return info.size() != m_loadedSize || info.lastModified() != m_loadedModified;
 }
 
 bool WorkingFileEditorDialog::confirmDiscard()

@@ -25,6 +25,10 @@ signals:
 private:
     void onReadyRead();
     void onChildExited();
+    void closeMaster();
+    void signalChild(int signalNumber);
+    bool waitForChild(int *status, int maxAttempts);
+    bool reapChildBlocking(int *status);
 
     int m_masterFd = -1;
     int m_childPid = -1;

@@ -8,23 +8,40 @@
 #include <QWidget>
 #include <QtConcurrent>
 
+#include <atomic>
+#include <memory>
 #include <type_traits>
 #include <utility>
 
 namespace BusyOperation {
 
-// Runs work on a worker thread while showing an indeterminate modal progress dialog.
+using CancelFlag = std::shared_ptr<std::atomic_bool>;
+
+// Runs work on a worker thread while showing an indeterminate modal progress
+// dialog. With a cancel flag the dialog gets a Cancel button that stores true
+// into the flag; the work itself must poll the flag and stop early.
 template <typename Func>
-auto run(QWidget *parent, const QString &label, Func &&func) -> std::invoke_result_t<Func>
+auto run(QWidget *parent, const QString &label, Func &&func, CancelFlag cancel = {})
+    -> std::invoke_result_t<Func>
 {
     using Result = std::invoke_result_t<Func>;
 
-    QProgressDialog dialog(label, QString(), 0, 0, parent);
+    const QString cancelText =
+        cancel ? QCoreApplication::translate("BusyOperation", "Cancel") : QString();
+    QProgressDialog dialog(label, cancelText, 0, 0, parent);
     dialog.setWindowModality(Qt::ApplicationModal);
     dialog.setMinimumDuration(0);
-    dialog.setCancelButton(nullptr);
+    if (!cancel) {
+        dialog.setCancelButton(nullptr);
+    }
     dialog.setMinimumWidth(320);
     dialog.setValue(0);
+
+    if (cancel) {
+        QObject::connect(&dialog, &QProgressDialog::canceled, &dialog,
+                         [cancel]() { cancel->store(true); });
+    }
+
     dialog.show();
     QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 

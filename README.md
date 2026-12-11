@@ -23,7 +23,7 @@ To release a new version, edit `VERSION` only, then rebuild the package.
 ### Ubuntu
 
 ```bash
-sudo apt install build-essential cmake git qt6-base-dev
+sudo apt install build-essential cmake git qt6-base-dev qt6-l10n-tools
 ```
 
 ### macOS (Homebrew)
@@ -45,7 +45,7 @@ On macOS, pass `CMAKE_PREFIX_PATH` if Qt is not found automatically (see above).
 
 ### macOS package (.dmg)
 
-Build a self-contained `.app` with bundled Qt libraries. Version is read from [`VERSION`](../VERSION); the output is `dist/git_view-<version>-macos.dmg`.
+Build a self-contained `.app` with bundled Qt libraries. Version is read from [`VERSION`](VERSION); the output is `dist/git_view-<version>-macos.dmg`.
 
 ```bash
 brew install qt@6 cmake git
@@ -92,7 +92,8 @@ git_view --action file-history --file src/main.cpp /path/to/repo
 git_view --action file-diff --diff-scope staged --file README.md /path/to/repo
 ```
 
-Actions: `open`, `working-changes`, `file-history`, `file-diff`, `commit`, `log`.
+Actions: `open`, `working-changes`, `file-history`, `file-diff`, `commit`, `log`, `fetch`, `pull`, `push`.
+Other options: `--repo`, `--file`, `--diff-scope`, `--lang`.
 
 ## File manager integration (Ubuntu / Nautilus)
 
@@ -139,14 +140,39 @@ Configuration (manual install only): `~/.config/git_view/integration.conf` (`GIT
 
 ## Features (current)
 
-- Open local repository, list branches (local and remote)
+- Open local repository, list branches (local and remote) with ahead/behind counters
 - Commit history with **branch graph** (lane layout) and metadata columns
+- Search commit messages (Ctrl+F) across the selected branch or all branches
 - Commit details panel: file list + **per-file diff** (`git show`, syntax highlighting)
-- **Working tree** tab: uncommitted/staged changes (`git status`, `git diff`)
-- **Commit** working tree changes (`git add -A`, `git commit`) via dialog
-- Create branches (`git branch` / `git checkout -b`, optional base ref)
-- Merge branch into current (optional `--no-ff`, conflict file list, abort merge)
+- **Working tree** tab: uncommitted/staged changes (`git status`, `git diff`),
+  stage/unstage per file, discard, add to `.gitignore`, built-in file editor
+- **Commit** working tree changes (`git add -A` or staged only), amend, undo last commit
+- Create/delete branches, checkout branch or commit, merge with conflict handling and abort
+- Push, pull, fetch (with authentication help for HTTPS and SSH)
+- File history and file diff windows, also available from the file manager menu
+- Stash: save changes (optionally with untracked files), apply/pop/drop from **Repository → Stashes…**
+- **Embedded terminal** (real PTY, see above)
 - Load more commits (pagination in pages of 500)
+- UI translations (Russian included); language follows the system locale
+
+### Translations
+
+Translation sources live in `translations/`. The `.qm` files are compiled at build
+time (requires `qt6-l10n-tools` / `lrelease`) and embedded into the binary.
+
+Language selection, in order of precedence:
+
+1. `--lang <code>` command-line option (`auto`, `en`, `ru`):
+   ```bash
+   git_view --lang ru /path/to/repo
+   ```
+2. **View → Language** menu (Auto / English / Русский), saved in `QSettings`;
+   a restart is offered immediately after the change.
+3. `auto` follows the system locale (`LANG` / `LC_ALL`).
+
+```bash
+cmake --build build --target git_view_lupdate   # refresh .ts from src/
+```
 
 ## Project layout
 
@@ -154,8 +180,12 @@ Configuration (manual install only): `~/.config/git_view/integration.conf` (`GIT
 src/
   core/     Domain models, GraphLayout
   git/      Git CLI wrapper and parsers
-  ui/       MainWindow, CommitHistoryView, CommitDetailsPanel
-tests/
+  ui/       MainWindow, CommitHistoryView, CommitDetailsPanel, dialogs, terminal
+tests/      Unit tests (core/, git/ and selected ui/ code)
   fixtures/ Sample repo generator
 ```
-staged-test
+
+`src/core` and `src/git` are built as the `git_view_core` static library and shared
+with the unit tests. Compiler warnings (`-Wall -Wextra -Wpedantic`) are enabled for
+project code.
+

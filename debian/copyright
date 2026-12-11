@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: git_view
-Source: https://github.com/example/git_view
+Source: https://github.com/dimoniche/git_view
 
 Files: *
 Copyright: 2025 git_view contributors

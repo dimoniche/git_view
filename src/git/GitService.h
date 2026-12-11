@@ -4,6 +4,7 @@
 #include "core/Commit.h"
 #include "core/Tag.h"
 #include "core/GitRemote.h"
+#include "core/Stash.h"
 #include "core/CommitDetails.h"
 #include "core/WorkingTreeChange.h"
 #include "git/GitProcessRunner.h"
@@ -56,17 +57,23 @@ public:
     GitProcessResult initRepository(const QString &path,
                                     const QString &initialBranch = {}) const;
 
-    std::vector<Commit> logAll(const QString &repoPath, int maxCount = 500) const;
+    std::vector<Commit> logAll(const QString &repoPath, int maxCount = 500,
+                               const QString &messageFilter = {}) const;
     std::vector<Commit> logBranch(const QString &repoPath,
                                   const QString &branch,
-                                  int maxCount = 500) const;
-    int commitCount(const QString &repoPath, const QString &branch = {}) const;
-    std::vector<Branch> branches(const QString &repoPath) const;
+                                  int maxCount = 500,
+                                  const QString &messageFilter = {}) const;
+    int commitCount(const QString &repoPath, const QString &branch = {},
+                    const QString &messageFilter = {}) const;
+    std::vector<Branch> branches(const QString &repoPath,
+                                 const QString &knownCurrentBranch = {}) const;
     std::vector<Tag> tags(const QString &repoPath) const;
     QString currentBranch(const QString &repoPath) const;
-    QString displayBranchName(const QString &repoPath) const;
+    QString displayBranchName(const QString &repoPath,
+                              const QString &knownCurrentBranch = {}) const;
     static bool isPseudoDetachedBranchName(const QString &name);
-    BranchSyncCounts currentBranchSyncCounts(const QString &repoPath) const;
+    BranchSyncCounts currentBranchSyncCounts(const QString &repoPath,
+                                             const QString &knownBranch = {}) const;
     bool hasUncommittedChanges(const QString &repoPath) const;
     bool hasStagedChanges(const QString &repoPath) const;
 
@@ -75,6 +82,7 @@ public:
     GitProcessResult unstagePaths(const QString &repoPath, const QStringList &paths) const;
     QString configValue(const QString &repoPath, const QString &key) const;
     bool hasUserIdentity(const QString &repoPath) const;
+    bool hasCredentialHelperConfigured(const QString &repoPath) const;
     static bool isCommitIdentityError(const GitProcessResult &result);
     GitProcessResult setUserIdentity(const QString &repoPath,
                                      const QString &name,
@@ -83,7 +91,8 @@ public:
     QString remoteUrl(const QString &repoPath, const QString &remote, bool pushUrl = false) const;
     static bool isHttpsRemoteUrl(const QString &url);
     static bool isRemoteAuthError(const GitProcessResult &result);
-    GitProcessResult probeRemote(const QString &repoPath, const QString &remote) const;
+    GitProcessResult probeRemote(const QString &repoPath, const QString &remote,
+                                 GitProcessRunner::CancelFlag cancel = {}) const;
     bool hasRemoteCredentials(const QString &repoPath, const QString &url) const;
     GitProcessResult storeRemoteCredentials(const QString &repoPath,
                                             const QString &url,
@@ -131,22 +140,34 @@ public:
                                   bool push = false) const;
     GitProcessResult publishBranch(const QString &repoPath,
                                    const QString &branchName,
-                                   const QString &remote) const;
+                                   const QString &remote,
+                                   GitProcessRunner::CancelFlag cancel = {}) const;
     GitProcessResult pushBranch(const QString &repoPath,
                                 const QString &branchName,
                                 const QString &remote,
-                                bool forceWithLease = false) const;
+                                bool forceWithLease = false,
+                                GitProcessRunner::CancelFlag cancel = {}) const;
     GitProcessResult pullBranch(const QString &repoPath,
                                 const QString &remote,
-                                const QString &branchName) const;
-    GitProcessResult fetchAll(const QString &repoPath) const;
-    GitProcessResult fetchRemote(const QString &repoPath, const QString &remote) const;
+                                const QString &branchName,
+                                GitProcessRunner::CancelFlag cancel = {}) const;
+    GitProcessResult fetchAll(const QString &repoPath,
+                              GitProcessRunner::CancelFlag cancel = {}) const;
+    GitProcessResult fetchRemote(const QString &repoPath, const QString &remote,
+                                 GitProcessRunner::CancelFlag cancel = {}) const;
 
     GitProcessResult merge(const QString &repoPath,
                            const QString &branch,
                            bool noFf = false) const;
     GitProcessResult mergeAbort(const QString &repoPath) const;
     QStringList unmergedFiles(const QString &repoPath) const;
+
+    std::vector<StashEntry> stashes(const QString &repoPath) const;
+    GitProcessResult stashSave(const QString &repoPath, const QString &message,
+                               bool includeUntracked) const;
+    GitProcessResult stashApply(const QString &repoPath, int index) const;
+    GitProcessResult stashPop(const QString &repoPath, int index) const;
+    GitProcessResult stashDrop(const QString &repoPath, int index) const;
 
     CommitDetails commitDetails(const QString &repoPath, const QString &hash) const;
     QString commitFileDiff(const QString &repoPath,
@@ -157,6 +178,7 @@ public:
     std::vector<WorkingTreeChange> workingTreeChanges(const QString &repoPath) const;
     WorkingTreeChange changeForPath(const QString &repoPath, const QString &path) const;
     bool hasCachedDiffForPath(const QString &repoPath, const QString &path) const;
+    QStringList stagedPaths(const QString &repoPath) const;
     QString workingTreeFileDiff(const QString &repoPath,
                                 const QString &path,
                                 WorkingDiffScope scope,
@@ -187,7 +209,8 @@ private:
 
     std::vector<Commit> runLog(const QString &repoPath,
                                const QStringList &extraArgs,
-                               int maxCount) const;
+                               int maxCount,
+                               const QString &messageFilter = {}) const;
     void setError(const QString &message, const GitProcessResult &result) const;
 
     GitProcessRunner m_runner;

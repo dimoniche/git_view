@@ -23,6 +23,8 @@ struct AppLaunchOptions {
     QStringList inputPaths;
     QStringList filePaths;
     WorkingDiffScope diffScope = WorkingDiffScope::Unstaged;
+    // Empty when --lang was not given (the saved/auto setting applies).
+    QString language;
     bool showHelp = false;
     bool valid = true;
     QString errorMessage;

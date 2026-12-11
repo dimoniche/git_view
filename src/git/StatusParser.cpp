@@ -118,4 +118,45 @@ bool parsePorcelainLine(const QString &line, WorkingTreeChange *change)
     return !change->path.isEmpty();
 }
 
+QStringList splitNulSeparated(const QString &output)
+{
+    return output.split(QChar::Null, Qt::SkipEmptyParts);
+}
+
+std::vector<WorkingTreeChange> parsePorcelainZOutput(const QString &output)
+{
+    const QStringList entries = splitNulSeparated(output);
+    std::vector<WorkingTreeChange> changes;
+    changes.reserve(static_cast<size_t>(entries.size()));
+
+    for (int i = 0; i < entries.size(); ++i) {
+        const QString &entry = entries.at(i);
+        if (entry.size() < 4 || entry.at(2) != QLatin1Char(' ')) {
+            continue;
+        }
+
+        WorkingTreeChange change;
+        change.indexStatus = entry.at(0);
+        change.workTreeStatus = entry.at(1);
+        QString path = entry.mid(3);
+
+        const bool renamed = change.indexStatus == QLatin1Char('R')
+                             || change.workTreeStatus == QLatin1Char('R')
+                             || change.indexStatus == QLatin1Char('C')
+                             || change.workTreeStatus == QLatin1Char('C');
+        if (renamed && i + 1 < entries.size()) {
+            // -z lists the target path first, then the original path.
+            path = entries.at(++i) + QStringLiteral(" -> ") + path;
+        }
+
+        if (path.isEmpty()) {
+            continue;
+        }
+        change.path = path;
+        changes.push_back(std::move(change));
+    }
+
+    return changes;
+}
+
 } // namespace StatusParser

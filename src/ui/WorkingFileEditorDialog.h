@@ -3,6 +3,7 @@
 #include "core/WorkingTreeChange.h"
 #include "git/GitService.h"
 
+#include <QDateTime>
 #include <QWidget>
 #include <functional>
 
@@ -42,6 +43,8 @@ private:
     bool saveToDisk();
     bool confirmDiscard();
     void updateSaveState();
+    void captureDiskState();
+    bool diskChangedSinceLoad() const;
     QString absolutePath() const;
     OpenCheck inspectContent() const;
 
@@ -52,6 +55,9 @@ private:
     WorkingDiffScope m_scope = WorkingDiffScope::Unstaged;
     SavedCallback m_onSaved;
     QString m_loadedContent;
+    QDateTime m_loadedModified;
+    qint64 m_loadedSize = -1;
+    bool m_utf8Bom = false;
     bool m_dirty = false;
 
     class SourceCodeView *m_editor = nullptr;

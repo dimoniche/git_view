@@ -17,6 +17,10 @@ private slots:
     void validateBranchNameAcceptsFeatureBranch();
     void unstagedScopeDoesNotShowStagedOnlyChanges();
     void stagedDiffForLiveGitServiceFile();
+    void workingTreeChangesKeepsSpecialFileNames();
+    void workingTreeChangesReportsRename();
+    void stagedPathsListsOnlyIndexChanges();
+    void hasCachedDiffForPathMatchesIndexSpelling();
 };
 
 void TestGitStagedDiff::parsesStagedOnlyPorcelain()
@@ -186,6 +190,142 @@ void TestGitStagedDiff::validateBranchNameAcceptsFeatureBranch()
     GitService git;
     QVERIFY(git.validateBranchName(QStringLiteral("/tmp"), QStringLiteral("feature/test")).isEmpty());
     QVERIFY(!git.validateBranchName(QStringLiteral("/tmp"), QStringLiteral("bad..name")).isEmpty());
+}
+
+void TestGitStagedDiff::workingTreeChangesKeepsSpecialFileNames()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString repo = temp.path();
+
+    GitProcessRunner runner;
+    QVERIFY(runner.run(repo, {QStringLiteral("init")}).success());
+
+    const QString name = QStringLiteral("line\nbreak \"quoted\".txt");
+    QFile file(repo + QLatin1Char('/') + name);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("x\n");
+    file.close();
+
+    GitService git;
+    const std::vector<WorkingTreeChange> changes = git.workingTreeChanges(repo);
+    QCOMPARE(changes.size(), size_t(1));
+    QCOMPARE(changes.front().path, name);
+}
+
+void TestGitStagedDiff::workingTreeChangesReportsRename()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString repo = temp.path();
+
+    GitProcessRunner runner;
+    auto run = [&](const QStringList &args) {
+        const GitProcessResult result = runner.run(repo, args);
+        QVERIFY2(result.success(), qPrintable(result.stderrText));
+    };
+
+    run({QStringLiteral("init")});
+    run({QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("t@t")});
+    run({QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("t")});
+
+    QFile oldFile(repo + QStringLiteral("/old.txt"));
+    QVERIFY(oldFile.open(QIODevice::WriteOnly));
+    oldFile.write("content\n");
+    oldFile.close();
+
+    run({QStringLiteral("add"), QStringLiteral("old.txt")});
+    run({QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("init")});
+
+    QVERIFY(QFile::rename(repo + QStringLiteral("/old.txt"),
+                          repo + QStringLiteral("/new.txt")));
+    run({QStringLiteral("add"), QStringLiteral("-A")});
+
+    GitService git;
+    const std::vector<WorkingTreeChange> changes = git.workingTreeChanges(repo);
+    QCOMPARE(changes.size(), size_t(1));
+    QCOMPARE(changes.front().path, QStringLiteral("old.txt -> new.txt"));
+    QVERIFY(changes.front().hasStaged());
+}
+
+void TestGitStagedDiff::stagedPathsListsOnlyIndexChanges()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString repo = temp.path();
+
+    GitProcessRunner runner;
+    auto run = [&](const QStringList &args) {
+        const GitProcessResult result = runner.run(repo, args);
+        QVERIFY2(result.success(), qPrintable(result.stderrText));
+    };
+
+    run({QStringLiteral("init")});
+    run({QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("t@t")});
+    run({QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("t")});
+
+    for (const QString &name : {QStringLiteral("staged.txt"), QStringLiteral("worktree.txt")}) {
+        QFile file(repo + QLatin1Char('/') + name);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("base\n");
+        file.close();
+    }
+    run({QStringLiteral("add"), QStringLiteral(".")});
+    run({QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("init")});
+
+    QFile stagedFile(repo + QStringLiteral("/staged.txt"));
+    QVERIFY(stagedFile.open(QIODevice::Append));
+    stagedFile.write("staged change\n");
+    stagedFile.close();
+    QFile worktreeFile(repo + QStringLiteral("/worktree.txt"));
+    QVERIFY(worktreeFile.open(QIODevice::Append));
+    worktreeFile.write("worktree change\n");
+    worktreeFile.close();
+
+    run({QStringLiteral("add"), QStringLiteral("staged.txt")});
+
+    GitService git;
+    const QStringList staged = git.stagedPaths(repo);
+    QCOMPARE(staged.size(), 1);
+    QCOMPARE(staged.first(), QStringLiteral("staged.txt"));
+
+    QVERIFY(git.hasCachedDiffForPath(repo, QStringLiteral("staged.txt")));
+    QVERIFY(!git.hasCachedDiffForPath(repo, QStringLiteral("worktree.txt")));
+}
+
+void TestGitStagedDiff::hasCachedDiffForPathMatchesIndexSpelling()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString repo = temp.path();
+
+    GitProcessRunner runner;
+    auto run = [&](const QStringList &args) {
+        const GitProcessResult result = runner.run(repo, args);
+        QVERIFY2(result.success(), qPrintable(result.stderrText));
+    };
+
+    run({QStringLiteral("init")});
+    run({QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("t@t")});
+    run({QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("t")});
+
+    QFile file(repo + QStringLiteral("/README.md"));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("one\n");
+    file.close();
+    run({QStringLiteral("add"), QStringLiteral("README.md")});
+    run({QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("init")});
+
+    QVERIFY(file.open(QIODevice::Append));
+    file.write("two\n");
+    file.close();
+    run({QStringLiteral("add"), QStringLiteral("README.md")});
+
+    GitService git;
+    // Direct spelling short-circuits; different casing exercises the index
+    // listing fallback that used to run for every file on every refresh.
+    QVERIFY(git.hasCachedDiffForPath(repo, QStringLiteral("README.md")));
+    QVERIFY(git.hasCachedDiffForPath(repo, QStringLiteral("readme.md")));
 }
 
 QTEST_MAIN(TestGitStagedDiff)

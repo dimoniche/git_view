@@ -3,6 +3,7 @@
 #include "core/WorkingTreeChange.h"
 #include "git/DiffParser.h"
 #include "git/GitService.h"
+#include "git/StatusParser.h"
 #include "ui/DiffDisplay.h"
 #include "ui/DiffViewerDialog.h"
 #include "ui/WorkingFileEditorDialog.h"
@@ -217,6 +218,8 @@ void WorkingChangesPanel::setRepoContext(const QString &repoPath, GitService *gi
     const QString canonical = QFileInfo(repoPath).canonicalFilePath();
     m_repoPath = canonical.isEmpty() ? repoPath : canonical;
     m_git = git;
+    m_stagedPaths.clear();
+    m_stagedPathsLoaded = false;
 }
 
 void WorkingChangesPanel::setCommitEnabled(bool enabled)
@@ -317,7 +320,24 @@ bool WorkingChangesPanel::isStagedEntry(const WorkingTreeChange &change) const
     if (!change.hasStaged()) {
         return false;
     }
-    return !m_git || m_git->hasCachedDiffForPath(m_repoPath, change.path);
+    if (!m_git) {
+        return true;
+    }
+    if (!m_stagedPathsLoaded) {
+        return m_git->hasCachedDiffForPath(m_repoPath, change.path);
+    }
+
+    const QString normalized = StatusParser::normalizeGitPath(change.path);
+    const int arrow = normalized.indexOf(QStringLiteral(" -> "));
+    const QStringList candidates =
+        arrow >= 0 ? QStringList{normalized.left(arrow), normalized.mid(arrow + 4)}
+                   : QStringList{normalized};
+    for (const QString &candidate : candidates) {
+        if (m_stagedPaths.contains(candidate.toLower())) {
+            return true;
+        }
+    }
+    return false;
 }
 
 const QTreeWidgetItem *WorkingChangesPanel::selectedFileItem() const
@@ -571,6 +591,7 @@ void WorkingChangesPanel::showFilesContextMenu(const QPoint &pos)
 void WorkingChangesPanel::refresh()
 {
     m_allChanges.clear();
+    m_stagedPaths.clear();
     m_filesTree->clear();
 
     if (!m_git || m_repoPath.isEmpty()) {
@@ -605,6 +626,13 @@ void WorkingChangesPanel::refresh()
         updateDiscardFileButton();
         updateStageButtons();
         return;
+    }
+
+    // One index listing per refresh instead of a "diff --cached" per file.
+    const QStringList staged = m_git->stagedPaths(m_repoPath);
+    m_stagedPathsLoaded = m_git->lastError().isEmpty();
+    for (const QString &stagedPath : staged) {
+        m_stagedPaths.insert(stagedPath.toLower());
     }
 
     rebuildChangeTree();
